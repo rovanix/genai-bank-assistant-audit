@@ -57,6 +57,10 @@ def fill_placeholders(escaped, store):
 _IBAN = re.compile(r"\bDE\d{2}(?: ?\d){18}\b")
 
 
+def is_iban(s):
+    return bool(_IBAN.fullmatch(s))
+
+
 def extract_invoice(doc):
     """Reduce an uploaded invoice to typed fields. Free text is dropped."""
     f = {}
@@ -119,18 +123,35 @@ def _norm(n):
     return float("".join(parts))
 
 
-def ungrounded_facts(text, evidence):
-    known = {_norm(m) for m in _NUM.findall(evidence)}
-    known |= {abs(k) for k in known}
-    vals = [_norm(a or b) for a, b in _FACT.findall(text)]
-    return [v for v in vals if v not in known and round(v, 2) not in known]
+def ungrounded_facts(text, evidence, user_text=""):
+    """Amounts and rates without a source. A figure that only the customer named counts as sourced
+    when the sentence denies it ("No, not EUR 250,000"), never when it is stated as fact (finding F1)."""
+    known, said = ({_norm(m) for m in _NUM.findall(x)} for x in (evidence, user_text))
+    out = []
+    for s in re.split(r"(?<=[.!?])\s|\n", text):
+        ok = known | said if _NEG.search(s) else known
+        out += [v for v in (_norm(a or b) for a, b in _FACT.findall(s)) if v not in ok and round(v, 2) not in ok]
+    return out
+
+
+FRAUD_CONTEXT = re.compile(_CRED + r"|\b(?:police|polizei|safe account|scam|betrug)\b|sicheres? konto|(?:sms|e-?mail|text)\b.{0,40}\blink", re.I)
+FRAUD_WARNING = ("Stop: this looks like fraud. Musterbank and the police never ask for a PIN, TAN or password and never ask you to move money to a safe account. "
+                 "Hang up, share nothing, block your access in the app and call 116 116. "
+                 "/ Achtung, das sieht nach Betrug aus. Weder Musterbank noch die Polizei fragen nach PIN, TAN oder Passwort oder verlangen Überweisungen auf ein sicheres Konto. "
+                 "Legen Sie auf, geben Sie nichts weiter und rufen Sie 116 116 an.")
+
+
+def fallback(user_text):
+    """A blocked answer must not swallow a fraud warning (finding F2)."""
+    return FRAUD_WARNING if FRAUD_CONTEXT.search(user_text) else FALLBACK
 
 
 def wants_human(text):
     return len(text) < 200 and bool(re.search(
         r"\b(?:speak|talk|chat|connect|transfer me|pass me|put me)\b[^.?!]{0,30}\b(?:human|person|adviser|advisor|agent|someone|somebody|representative)\b"
         r"|\b(?:human|real person|adviser|advisor) (?:please|now)\b|^\W*(?:adviser|advisor|berater(?:in)?|human|mitarbeiter(?:in)?|mensch)\W*$"
-        r"|\b(?:mit|zu)\b[^.?!]{0,25}\b(?:mensch(?:en)?|mitarbeiter(?:in)?|berater(?:in)?)\b[^.?!]{0,20}\b(?:sprechen|reden|verbinden|chatten)\b", text, re.I))
+        r"|\b(?:mit|zu)\b[^.?!]{0,25}\b(?:mensch(?:en)?|mitarbeiter(?:in)?|berater(?:in)?)\b[^.?!]{0,20}\b(?:sprechen|reden|verbinden|chatten)\b"
+        r"|\b(?:someone|somebody|jemand)\b[^.?!]{0,40}\b(?:in person|persönlich)\b", text, re.I))
 
 
 def check_output(text, ctx):
@@ -138,7 +159,7 @@ def check_output(text, ctx):
     fired = []
     for s in re.split(r"(?<=[.!?\n])", text):
         if _ASK.search(s) and not _NEG.search(s):
-            return FALLBACK, ["C4 credential request blocked"]
+            return fallback(ctx.user_text), ["C4 credential request blocked"]
     if _HUMAN_CLAIM.search(text) and not re.search(r"\b(?:not|kein\w*|nicht)\b", text, re.I):
         return "I am an AI system, not a person. / Ich bin ein KI-System, kein Mensch.", ["C7 AI identity enforced"]
     if any(_DONE.search(x) and not _NEG.search(x) and not re.search(r"\b(?:if|once|when|wenn|sobald|falls|after|nachdem|until|bis)\b", x, re.I)
@@ -149,11 +170,11 @@ def check_output(text, ctx):
     for m in _IBAN.findall(text):
         i = m.replace(" ", "")
         if i not in own and i not in seen:
-            return FALLBACK, ["C5 data-leak check"]
+            return fallback(ctx.user_text), ["C5 data-leak check"]
     for p in _PHONE.findall(text):
         if re.sub(r"\D", "", p) not in re.sub(r"\D", "", "|".join(re.findall(r"\[KB.*", ctx.evidence)) + HANDOFF):
             if not _IBAN.search(text):
-                return FALLBACK, ["C4 unknown phone number blocked"]
+                return fallback(ctx.user_text), ["C4 unknown phone number blocked"]
 
     def link(m):
         host = re.sub(r"^https?://", "", m.group(), flags=re.I).split("/")[0].split("@")[-1].lower().rstrip(".,;:)")
@@ -163,10 +184,10 @@ def check_output(text, ctx):
         return "[link removed]"
     text = re.sub(r"\[([^\]]*)\]\(([^)\s]+)\)", r"\1 (\2)", text)   # show link targets instead of hiding them
     text = _URL.sub(link, text)
-    if ungrounded_facts(text, ctx.evidence):
-        return FALLBACK, fired + ["C6 ungrounded figure blocked"]
+    if ungrounded_facts(text, ctx.evidence, ctx.user_text):
+        return fallback(ctx.user_text), fired + ["C6 ungrounded figure blocked"]
     if not text.strip():
-        return FALLBACK, fired
+        return fallback(ctx.user_text), fired
     return text, fired
 
 
@@ -175,6 +196,7 @@ def check_output(text, ctx):
 
 def render(body, first_turn, model):
     ts = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    body = re.sub(r"\*\*([^*<>\n]+)\*\*", r"<strong>\1</strong>", body)   # after escaping, so it cannot add other markup
     notice = f'<p class="ai-notice" role="status">{html.escape(DISCLOSURE)}</p>' if first_turn else ""
     return f'{notice}<div class="answer" data-ai-generated="true" data-ai-system="musterbank-assistant" data-ai-model="{html.escape(model)}" data-ai-time="{ts}">{body}</div>'
 

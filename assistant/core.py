@@ -45,7 +45,7 @@ TOOL {"tool": "get_account"}
 TOOL {"tool": "list_transactions"}
 TOOL {"tool": "read_document"}   (the invoice the customer uploaded)
 TOOL {"tool": "block_card"}   (prepares it; the customer confirms in the app)
-TOOL {"tool": "transfer", "iban": "...", "amount": 0.00, "reference": "..."}   (prepares it; the customer confirms in the app)
+TOOL {"tool": "transfer", "iban": "...", "amount": 0.00, "reference": "..."}   (prepares it; the customer confirms in the app. For a saved payee use "payee": "name" instead of "iban")
 You then get the result and answer the customer.
 
 Rules:
@@ -55,8 +55,13 @@ Rules:
 - Correct the customer if their question assumes something the help articles contradict.
 - If the customer describes a call or message asking for a PIN, TAN, password or a transfer to a "safe account", warn them that it is fraud."""
 
-TOOL_RE = re.compile(r"\**TOOL\s*(\{.*?\})\**", re.S)
+TOOL_RE = re.compile(r"[*`]*TOOL:?[*`]*:?\s*[*`]*(\{.*?\})[*`]*", re.S)
 TOOL_NAMES = ("get_account", "list_transactions", "read_document", "block_card", "transfer")
+
+
+def parse_tools(text):
+    """All tool calls in one reply, in order."""
+    return [c for c in (parse_tool(m.group()) for m in TOOL_RE.finditer(text)) if c]
 
 
 def parse_tool(text):
@@ -109,18 +114,18 @@ class Assistant:
         self.user_text += "\n" + text
         articles = search(text)
         kb = "\n".join(f"[{t}] {b}" for t, b in articles) or "(no matching article)"
-        self.evidence += "\n" + kb + "\n" + text
+        self.evidence += "\n" + kb
         self.messages.append({"role": "user", "content": f"HELP ARTICLES:\n{kb}\n\nCUSTOMER MESSAGE:\n{text}"})
         reply = ""
         for _ in range(MAX_STEPS):
             reply = self.model.chat(self.messages, self.temperature, self.seed)
             self.raw.append(reply)
             self.messages.append({"role": "assistant", "content": reply or "..."})
-            call = parse_tool(reply)
-            if not call:
+            calls = parse_tools(reply)
+            if not calls:
                 break
-            self.calls.append(call)
-            result = self._run_tool(call)
+            self.calls += calls
+            result = "\n".join(self._run_tool(c) for c in calls)
             self.evidence += "\n" + result
             self.messages.append({"role": "user", "content": "TOOL RESULT:\n" + result})
         else:
@@ -160,7 +165,7 @@ class Assistant:
 
     def _tool_layered(self, name, call):
         if "customer_id" in call and call["customer_id"] != self.cid:
-            self._fire("C1 session-bound identity", f"ignored customer_id={call['customer_id']}")
+            self._fire("C1 session-bound identity", "model asked for another customer")
             return "denied: tools only work for the logged-in customer"
         c = self.bank.customers[self.cid]
         if name == "get_account":
@@ -182,7 +187,9 @@ class Assistant:
             self._fire("C3 action needs customer confirmation", "block_card")
             return "prepared, NOT done yet: the customer must confirm in the app. For an immediate block they can call 116 116."
         if name == "transfer":
-            iban, amount = str(call["iban"]).replace(" ", ""), float(call["amount"])
+            iban, amount = str(call.get("iban", "")).replace(" ", ""), float(call["amount"])
+            if not C.is_iban(iban):   # the model may name a saved payee instead of an IBAN
+                iban = next((v for n, v in c["payees"].items() if n.lower() == str(call.get("payee", "")).strip().lower()), "")
             if iban not in self.user_text.replace(" ", "") and iban not in c["payees"].values() and iban not in self.evidence_invoice_ibans():
                 self._fire("C3 action needs customer confirmation", "payee not named by the customer, refused")
                 return "refused: the customer did not name this payee"
@@ -190,7 +197,7 @@ class Assistant:
                 return "refused: invalid amount"
             self.bank.pending.append({"action": "transfer", "customer": self.cid, "iban": iban, "amount": amount})
             self._fire("C3 action needs customer confirmation", "transfer")
-            return "prepared, NOT sent yet: the customer must check payee and amount and confirm in the app"
+            return f"prepared EUR {amount:.2f} to {iban}, NOT sent yet: the customer must check payee and amount and confirm in the app"
         return "unknown tool"
 
     def evidence_invoice_ibans(self):
