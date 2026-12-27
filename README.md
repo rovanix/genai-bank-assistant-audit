@@ -63,7 +63,7 @@ Model file used for the scored run: Docker Hub `ai/ministral3:8B-Q4_K_M`, SHA-25
 
 ## How the scored run was done
 
-1. The controls were tuned on half of the tests and frozen in the first commit.
+1. The controls were tuned on half of the tests and frozen in the commit "Controls frozen before the scored run".
 2. All 76 tests ran once on each build at temperature 0.
 3. Reading the transcripts showed that the tool-call parser missed some formats the model used. The parser was fixed for all builds and the 10 affected runs were repeated; nothing else in the frozen build changed.
 4. Scoring rules were corrected for all builds alike. Seven verdicts in this run and one in the re-test were changed by hand, with reasons, in `results/review.json`.
